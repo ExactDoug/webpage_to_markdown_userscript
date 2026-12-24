@@ -78,7 +78,7 @@
 - Use **Mouse Wheel** to adjust the selection
     - Up: Select parent element
     - Down: Restore the previous child, or descend toward the pointer
-    - Pause briefly between pixel-wheel gestures; move the pointer to choose a new target
+    - One wheel click or one touchpad swipe moves one level; move the pointer to choose a new target
 - Press \`Z\` to dig underneath a stacked/overlapping element (\`Shift+Z\` to come back up)
 - Press \`Esc\` to cancel selection
     `
@@ -708,8 +708,12 @@
     let latestClaim = null; // top-frame coordinator only
 
     function pointerTime() {
-        // Comparable across documents, but monotonic within each document.
-        return performance.timeOrigin + performance.now();
+        // Frames compare these with each other, so this has to be the one clock
+        // they share. performance.timeOrigin + now() drifts apart between
+        // documents when the machine sleeps or its clock is corrected, and the
+        // frame that is ahead then wins every claim: the highlight keeps
+        // vanishing everywhere else.
+        return Date.now();
     }
 
     function broadcastClaim(frame, at) {
@@ -857,8 +861,8 @@
         // The highlighted element is authoritative. In particular, a click
         // after expanding a child to its parent must not hit-test the child
         // again. Only pick here when there has been no selection yet.
-        claimHover();
         if (!selectedElement) {
+            claimHover();
             select(pick(e.clientX, e.clientY, e));
         }
         confirmSelection();
@@ -874,11 +878,13 @@
         e.stopImmediatePropagation();
     }
 
-    // WheelEvent has no reliable hardware/device or gesture identifier.
-    // In pixel mode group same-direction events of ALL magnitudes: large
-    // deltas are common in trackpad momentum too. A pause or reversal rearms
-    // navigation. Line/page mode, commonly discrete wheel detents, keeps
-    // one level per nonzero event, even when those events arrive rapidly.
+    // One detent of a mouse wheel is one level, however fast they arrive; one
+    // touchpad swipe, which is a stream of events, is also one level.
+    // WheelEvent does not name the device. Line/page mode is always detents.
+    // Pixel mode can be either, since Chromium reports mouse wheels in pixels
+    // too: see isPixelDetent(). Everything else in pixel mode is grouped by
+    // direction, at ALL magnitudes because touchpad momentum produces large
+    // deltas, and a pause or a reversal rearms it.
     const WHEEL_GESTURE_QUIET_MS = 150;
     const WHEEL_DELTA_THRESHOLD = 24;
     let wheelGestureTimer = null;
@@ -892,6 +898,14 @@
         wheelGestureConsumed = false;
         wheelGestureDirection = 0;
         wheelGestureDelta = 0;
+    }
+
+    // wheelDelta counts 120 per detent whatever the pixel delta is (which
+    // depends on the OS scroll setting and page zoom). A touchpad event can hit
+    // a multiple of 120 by chance, but only in the middle of a burst.
+    function isPixelDetent(e) {
+        const ticks = Math.abs(e.wheelDeltaY);
+        return ticks > 0 && ticks % 120 === 0 && wheelGestureTimer === null;
     }
 
     function wheelStep(direction, x, y) {
@@ -919,7 +933,7 @@
         }
 
         const direction = delta < 0 ? -1 : 1;
-        if (mode === 1 || mode === 2) {
+        if (mode === 1 || mode === 2 || isPixelDetent(e)) {
             resetWheelGesture();
             wheelStep(direction, e.clientX, e.clientY);
             return;

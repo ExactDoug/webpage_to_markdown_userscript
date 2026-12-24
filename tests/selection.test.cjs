@@ -128,8 +128,8 @@ class World {
         this.autoFlush = true;
         this.top = this.frame();
     }
-    frame() {
-        const frame = new Frame(this);
+    frame(options) {
+        const frame = new Frame(this, options);
         if (this.top) {
             this.top.window[this.top.window.length++] = frame.window;
         }
@@ -170,7 +170,9 @@ class World {
 }
 
 class Frame {
-    constructor(world) {
+    // clockSkew: how far this document's performance clock runs ahead of the
+    // others. Real ones drift apart when the machine sleeps or NTP steps.
+    constructor(world, { clockSkew = 0 } = {}) {
         this.world = world;
         this.document = new Document();
         this.window = new EventTarget();
@@ -194,7 +196,7 @@ class Frame {
             GM_setClipboard() {},
             GM_registerMenuCommand: (_label, callback) => { this.menu = callback; },
             Date: class extends Date { static now() { return world.time; } },
-            performance: { timeOrigin: 0, now: () => world.time },
+            performance: { timeOrigin: clockSkew, now: () => world.time },
             setTimeout: (fn, ms) => {
                 const id = ++world.nextTimer;
                 world.timers.set(id, { fn, at: world.time + ms });
@@ -387,6 +389,35 @@ test('mixed-magnitude and large pixel bursts navigate one level and rearm after 
     f.world.advance(150);
     f.wheel(100);
     f.assertHighlight(f.leaf);
+});
+
+test('mouse-wheel detents reported in pixel mode move one level each, however fast', () => {
+    const { top: f } = new World();
+    f.start();
+    f.hover(f.leaf);
+    // Chromium on Windows: deltaMode 0, 100px and wheelDelta 120 per detent.
+    const detent = direction => f.wheel(100 * direction, { wheelDeltaY: -120 * direction });
+    for (const target of [f.second, f.parent, f.root]) {
+        detent(-1);
+        f.assertHighlight(target);
+        f.world.advance(40);
+    }
+    for (const target of [f.parent, f.second, f.leaf]) {
+        detent(1);
+        f.assertHighlight(target);
+        f.world.advance(40);
+    }
+});
+
+test('a touchpad burst that happens to contain a detent-sized event is still one step', () => {
+    const { top: f } = new World();
+    f.start();
+    f.hover(f.leaf);
+    for (const delta of [-7, -30, -120, -240, -64, -120, -9]) {
+        f.wheel(delta, { wheelDeltaY: -delta });
+        f.world.advance(10);
+    }
+    f.assertHighlight(f.second);
 });
 
 test('small, zero, nonfinite, horizontal and pinch input does not cause unintended navigation', () => {
@@ -583,4 +614,22 @@ test('delayed frame claims cannot discard a more recent wheel-adjusted selection
     b.assertHighlight(b.second);
     a.assertHighlight(null);
     world.top.assertHighlight(null);
+});
+
+test('an iframe whose clock runs ahead cannot take the selection back from the top page', async () => {
+    const world = new World();
+    const { top } = world;
+    const ahead = world.frame({ clockSkew: 3600000 });
+    top.start();
+    ahead.hover(ahead.leaf);
+    world.advance(200);
+    top.hover(top.leaf);
+    ahead.assertHighlight(null);
+    world.advance(200);
+    top.wheel(-30);
+    top.assertHighlight(top.second);
+    world.advance(200);
+    top.click(top.leaf);
+    await world.settle();
+    assert.deepEqual(top.converted, [top.second]);
 });
