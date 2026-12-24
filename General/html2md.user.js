@@ -482,6 +482,69 @@
         drawBox();
     }
 
+    // Wheel navigation is a reversible traversal, not a generic "parent /
+    // first child" pair. Keep the exact child we expanded from so scrolling
+    // back down restores that element even when the parent has several
+    // children and the original element is not the first one.
+    const wheelSelectionHistory = [];
+    const MAX_WHEEL_SELECTION_HISTORY = 100;
+
+    function parentAcrossShadow(node) {
+        if (!node) return null;
+        if (node.parentElement) return node.parentElement;
+        const root = node.getRootNode && node.getRootNode();
+        return root && typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot
+            ? root.host : null;
+    }
+
+    function directChildContaining(parent, descendant) {
+        if (!parent || !descendant || descendant === parent) return null;
+        let node = descendant;
+        let previous = node;
+        while (node && node !== parent) {
+            previous = node;
+            node = parentAcrossShadow(node);
+        }
+        return node === parent && previous !== parent ? previous : null;
+    }
+
+    function selectWheelParent() {
+        if (!selectedElement) return;
+        const child = selectedElement;
+        const parent = parentAcrossShadow(child);
+        if (!parent || parent === document.documentElement) return;
+        wheelSelectionHistory.push({ parent: parent, child: child });
+        if (wheelSelectionHistory.length > MAX_WHEEL_SELECTION_HISTORY) {
+            wheelSelectionHistory.shift();
+        }
+        select(parent);
+    }
+
+    function selectWheelChild(x, y) {
+        if (!selectedElement) return;
+
+        // Prefer reversing the exact most recent expansion. This is the
+        // important invariant: parent -> child returns to the same child,
+        // regardless of the parent's child order.
+        for (let i = wheelSelectionHistory.length - 1; i >= 0; i--) {
+            const entry = wheelSelectionHistory[i];
+            if (entry.parent === selectedElement && entry.child && entry.child.isConnected) {
+                wheelSelectionHistory.splice(i, 1);
+                select(entry.child);
+                return;
+            }
+        }
+
+        // With no matching history (for example, the user starts by scrolling
+        // down), descend into the branch under the pointer rather than always
+        // choosing firstElementChild. Fall back to the first element child.
+        const hit = deepElementFromPoint(x, y);
+        const child = directChildContaining(selectedElement, hit) ||
+            selectedElement.firstElementChild ||
+            (selectedElement.shadowRoot ? selectedElement.shadowRoot.firstElementChild : null);
+        if (child) select(child);
+    }
+
     // ========================================================================
     // HIT TESTING
     // ========================================================================
@@ -626,6 +689,7 @@
     function endSelecting() {
         isSelecting = false;
         selectedElement = null;
+        wheelSelectionHistory.length = 0;
         peelDepth = 0;
         peelBase = null;
         hideBox();
@@ -697,25 +761,53 @@
         e.stopImmediatePropagation();
     }
 
+    // Treat a burst of wheel events as one gesture. Trackpads commonly emit
+    // many small deltaY events for one physical swipe; processing every event
+    // can jump several DOM levels before the user can react. A quiet period
+    // rearms the next gesture.
+    const WHEEL_GESTURE_QUIET_MS = 150;
+    const WHEEL_DELTA_THRESHOLD = 24;
+    let wheelGestureTimer = null;
+    let wheelGestureConsumed = false;
+    let wheelGestureDirection = 0;
+    let wheelGestureDelta = 0;
+
+    function resetWheelGesture() {
+        wheelGestureTimer = null;
+        wheelGestureConsumed = false;
+        wheelGestureDirection = 0;
+        wheelGestureDelta = 0;
+    }
+
     function onWheel(e) {
         if (!isSelecting) return;
         e.preventDefault();
         e.stopImmediatePropagation();
-        if (!selectedElement) return;
-        if (e.deltaY < 0) selectParent();
-        else selectFirstChild();
-    }
+        if (!selectedElement || !Number.isFinite(e.deltaY) || e.deltaY === 0) return;
 
-    function selectParent() {
-        const parent = selectedElement.parentElement ||
-            (selectedElement.getRootNode() instanceof ShadowRoot ? selectedElement.getRootNode().host : null);
-        if (parent && parent !== document.documentElement) select(parent);
-    }
+        // Normalize line/page deltas so the threshold behaves consistently
+        // across browser settings and input devices.
+        const multiplier = e.deltaMode === 1 ? 16 :
+            (e.deltaMode === 2 ? Math.max(1, window.innerHeight) : 1);
+        const delta = e.deltaY * multiplier;
+        const direction = delta < 0 ? -1 : 1;
 
-    function selectFirstChild() {
-        const kid = selectedElement.firstElementChild ||
-            (selectedElement.shadowRoot ? selectedElement.shadowRoot.firstElementChild : null);
-        if (kid) select(kid);
+        if (wheelGestureDirection && direction !== wheelGestureDirection) {
+            // A reversal starts a new gesture rather than allowing residual
+            // delta from the previous direction to trigger an unexpected step.
+            resetWheelGesture();
+        }
+        wheelGestureDirection = direction;
+        wheelGestureDelta += Math.abs(delta);
+
+        if (!wheelGestureConsumed && wheelGestureDelta >= WHEEL_DELTA_THRESHOLD) {
+            wheelGestureConsumed = true;
+            if (direction < 0) selectWheelParent();
+            else selectWheelChild(e.clientX, e.clientY);
+        }
+
+        if (wheelGestureTimer !== null) clearTimeout(wheelGestureTimer);
+        wheelGestureTimer = setTimeout(resetWheelGesture, WHEEL_GESTURE_QUIET_MS);
     }
 
     function matchesShortcut(e) {
