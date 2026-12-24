@@ -11,9 +11,17 @@ The suite runs the userscript's actual registered event handlers in separate VM 
 
 To verify that a regression is caught on another revision, set `USERSCRIPT_PATH` to an absolute path to that revision's userscript and run the same command.
 
+# Export tests in a real browser
+
+```sh
+PLAYWRIGHT_CORE=/path/to/node_modules/playwright-core node --test tests/export.browser.test.cjs
+```
+
+Shadow DOM, slots, iframes, Trusted Types and the Markdown converter cannot be stubbed usefully, so this suite loads the unmodified userscript into Chromium (or Firefox, with `BROWSER=firefox`) and uses real mouse and keyboard input. It skips itself when `playwright-core` is not found. Set `BROWSER_PATH` if the installed browser is not the build that Playwright version expects.
+
 ## Real-browser verification
 
-Use a branch build in your userscript manager and verify the following in Chromium and Firefox, ideally with both a conventional mouse wheel and a trackpad. The automated suite does not execute a real browser or the Markdown converter.
+Use a branch build in your userscript manager and verify the following in Chromium and Firefox, ideally with both a conventional mouse wheel and a trackpad. The selection suite does not execute a real browser, and neither suite covers a userscript manager or a physical wheel or touchpad.
 
 1. Hover the second of several sibling content blocks. Wheel up until the parent is highlighted. Click without moving the pointer out of the original child; verify Markdown contains **all** the parent's content, including the other siblings. Repeat with Enter and with slight mouse jitter before clicking.
 2. Expand several levels then reverse one at a time. Verify the highlight returns to the exact previous child, even when it is not the first child. Move the pointer intentionally to a different branch and verify old wheel history is not reused.
