@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Easy Web Page to Markdown
 // @namespace    http://tampermonkey.net/
-// @version      0.4.1
+// @version      0.4.2
 // @description  Convert selected HTML to Markdown
 // @author       ExactDoug (forked from shiquda)
 // @match        *://*/*
@@ -69,15 +69,16 @@
 
     const guide = `
 - Move the mouse to highlight an element
-- **Click** or press \`Enter\` to convert it
+- **Click** or press \`Enter\` to convert the highlighted element
 - Use **Arrow Keys** to select elements
     - Up: Select parent element
     - Down: Select first child element
     - Left: Select previous sibling element
     - Right: Select next sibling element
-- Use **Mouse Wheel** to zoom in/out
+- Use **Mouse Wheel** to adjust the selection
     - Up: Select parent element
-    - Down: Select first child element
+    - Down: Restore the previous child, or descend toward the pointer
+    - One wheel click or one touchpad swipe moves one level; move the pointer to choose a new target
 - Press \`Z\` to dig underneath a stacked/overlapping element (\`Shift+Z\` to come back up)
 - Press \`Esc\` to cancel selection
     `
@@ -458,7 +459,7 @@
     }
 
     function drawBox() {
-        if (!selectedElement || !selectedElement.isConnected) { hideBox(); return; }
+        if (!isCandidate(selectedElement)) { hideBox(); return; }
         const box = ensureBox();
         const r = rectOf(selectedElement, 0);
         box.style.display = 'block';
@@ -477,9 +478,112 @@
     }
 
     function select(el) {
-        if (!el) { selectedElement = null; hideBox(); return; }
-        selectedElement = el;
+        selectedElement = isCandidate(el) ? el : null;
         drawBox();
+    }
+
+    // Wheel navigation is a reversible traversal, not a generic "parent /
+    // first child" pair. Keep the exact child we expanded from so scrolling
+    // back down restores that element even when the parent has several
+    // children and the original element is not the first one.
+    const wheelSelectionHistory = [];
+    const MAX_WHEEL_SELECTION_HISTORY = 100;
+
+    function parentAcrossShadow(node) {
+        if (!node) return null;
+        if (node.parentElement) return node.parentElement;
+        const root = node.getRootNode && node.getRootNode();
+        return root && typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot
+            ? root.host : null;
+    }
+
+    function directChildContaining(parent, descendant) {
+        if (!parent || !descendant || descendant === parent) return null;
+        let node = descendant;
+        let previous = node;
+        while (node && node !== parent) {
+            previous = node;
+            node = parentAcrossShadow(node);
+        }
+        return node === parent && previous !== parent ? previous : null;
+    }
+
+    function firstSelectableChild(parent) {
+        for (const child of parent.children) {
+            if (isCandidate(child)) return child;
+        }
+        if (parent.shadowRoot) {
+            for (const child of parent.shadowRoot.children) {
+                if (isCandidate(child)) return child;
+            }
+        }
+        return null;
+    }
+
+    function selectWheelParent() {
+        if (!isCandidate(selectedElement)) return false;
+        const child = selectedElement;
+        const parent = parentAcrossShadow(child);
+        if (!isCandidate(parent)) return false;
+
+        // A history is a contiguous path from the initial target to the
+        // current selection, not a cache of every visited parent.
+        const entry = wheelSelectionHistory[wheelSelectionHistory.length - 1];
+        if (entry && entry.parent !== child) wheelSelectionHistory.length = 0;
+        wheelSelectionHistory.push({ parent: parent, child: child });
+        if (wheelSelectionHistory.length > MAX_WHEEL_SELECTION_HISTORY) {
+            wheelSelectionHistory.shift();
+        }
+        select(parent);
+        return true;
+    }
+
+    function selectWheelChild(x, y) {
+        if (!isCandidate(selectedElement)) return false;
+
+        // Reverse only the last expansion, and only if the child is STILL
+        // directly under this parent. A live node may have been reparented by
+        // a SPA; isConnected alone does not establish the relationship.
+        const entry = wheelSelectionHistory.pop();
+        if (entry && entry.parent === selectedElement &&
+                isCandidate(entry.child) && parentAcrossShadow(entry.child) === selectedElement) {
+            select(entry.child);
+            return true;
+        }
+        wheelSelectionHistory.length = 0;
+
+        // No valid reversal: follow the branch under the pointer. If there
+        // is no such branch, use the first selectable child, skipping our UI.
+        const hit = deepElementFromPoint(x, y);
+        const branch = directChildContaining(selectedElement, hit);
+        const child = isCandidate(branch) ? branch : firstSelectableChild(selectedElement);
+        if (!child) return false;
+        select(child);
+        return true;
+    }
+
+    // Selection made deliberately by wheel/keyboard must survive a click
+    // and small physical mouse jitter. An intentional move starts a new
+    // hover traversal. Measure displacement from the original anchor so
+    // several tiny moves eventually count as an intentional move.
+    const NAVIGATION_POINTER_SLOP = 6;
+    let navigationAnchor = null;
+
+    function anchorNavigation(x, y) {
+        navigationAnchor = { x: x, y: y };
+    }
+
+    function clearNavigation() {
+        navigationAnchor = null;
+        wheelSelectionHistory.length = 0;
+        resetWheelGesture();
+    }
+
+    function selectKeyboard(el) {
+        if (!isCandidate(el)) return;
+        clearNavigation();
+        select(el);
+        anchorNavigation(lastX, lastY);
     }
 
     // ========================================================================
@@ -487,7 +591,7 @@
     // ========================================================================
 
     function isCandidate(node) {
-        if (!node || node.nodeType !== 1) return false;
+        if (!node || node.nodeType !== 1 || !node.isConnected || node.ownerDocument !== document) return false;
         if (node === document.documentElement) return false;
         if (node.closest && node.closest('.h2m-ui')) return false;
         return true;
@@ -569,12 +673,24 @@
             case 'start':
                 beginSelecting();
                 break;
+            case 'requestStop':
+                if (IS_TOP) broadcast({ cmd: 'stop' });
+                break;
             case 'stop':
                 endSelecting();
                 break;
+            case 'requestClaim':
+                // A child cannot clear its sibling frames by only messaging
+                // the top. Relay the ownership change to all frames.
+                if (IS_TOP && isSelecting) broadcastClaim(data.frame, data.at);
+                break;
             case 'claim':
-                // Another frame owns the pointer now; drop our stale highlight.
-                if (data.frame !== frameId) { selectedElement = null; hideBox(); }
+                if (!isSelecting || e.source !== window.top || data.frame === frameId ||
+                        !Number.isFinite(data.at) || data.at < selectionStartedAt) break;
+                // A queued message must not clear a newer local pointer
+                // selection (e.g. moving rapidly between sibling frames).
+                if (lastPointerAt > data.at) publishClaim(lastPointerAt);
+                else dropSelection();
                 break;
             case 'result':
                 if (IS_TOP && typeof data.markdown === 'string') {
@@ -586,14 +702,53 @@
     });
 
     const frameId = Math.random().toString(36).slice(2);
-    let claimedAt = 0;
+    let selectionStartedAt = -Infinity;
+    let claimedAt = -Infinity;
+    let lastPointerAt = -Infinity;
+    let latestClaim = null; // top-frame coordinator only
+
+    function pointerTime() {
+        // Frames compare these with each other, so this has to be the one clock
+        // they share. performance.timeOrigin + now() drifts apart between
+        // documents when the machine sleeps or its clock is corrected, and the
+        // frame that is ahead then wins every claim: the highlight keeps
+        // vanishing everywhere else.
+        return Date.now();
+    }
+
+    function broadcastClaim(frame, at) {
+        if (typeof frame !== 'string' || !Number.isFinite(at) || at < selectionStartedAt) return;
+        // Claims may be delivered after a newer top-frame pointer event or
+        // another frame's claim. Always relay the newest known owner.
+        if (lastPointerAt > at) {
+            frame = frameId;
+            at = lastPointerAt;
+        }
+        if (latestClaim && latestClaim.at > at) {
+            frame = latestClaim.frame;
+            at = latestClaim.at;
+        }
+        latestClaim = { frame: frame, at: at };
+        // Clear the top synchronously; don't queue a self-directed claim that
+        // could later wipe out a new local selection.
+        if (frame !== frameId) dropSelection();
+        eachFrame(window.top, function (win) {
+            if (win !== window.top) post(win, { cmd: 'claim', frame: frame, at: at });
+        });
+    }
+
+    function publishClaim(at) {
+        claimedAt = at;
+        if (IS_TOP) broadcastClaim(frameId, at);
+        else post(window.top, { cmd: 'requestClaim', frame: frameId, at: at });
+    }
 
     function claimHover() {
-        const now = Date.now();
-        if (now - claimedAt < 150) return;
-        claimedAt = now;
-        if (!IS_TOP) post(window.top, { cmd: 'claim', frame: frameId });
-        else broadcast({ cmd: 'claim', frame: frameId });
+        lastPointerAt = pointerTime();
+        // After ownership was lost allow an immediate claim, even if the
+        // pointer returns within the previous throttle window.
+        if (selectedElement && lastPointerAt - claimedAt < 150) return;
+        publishClaim(lastPointerAt);
     }
 
     // ========================================================================
@@ -611,8 +766,9 @@
     function beginSelecting() {
         if (isSelecting) return;
         isSelecting = true;
-        peelDepth = 0;
-        peelBase = null;
+        dropSelection();
+        latestClaim = null;
+        selectionStartedAt = pointerTime();
         ensureLibs().catch(function (err) {
             if (IS_TOP) tip('Easy Web Page to Markdown: ' + err.message, 4000);
         });
@@ -623,18 +779,31 @@
         }
     }
 
-    function endSelecting() {
-        isSelecting = false;
+    function dropSelection() {
+        clearNavigation();
         selectedElement = null;
         peelDepth = 0;
         peelBase = null;
+        claimedAt = -Infinity;
+        lastPointerAt = -Infinity;
         hideBox();
+    }
+
+    function endSelecting() {
+        isSelecting = false;
+        dropSelection();
+        latestClaim = null;
         if (guideTip && guideTip.parentNode) guideTip.parentNode.removeChild(guideTip);
         guideTip = null;
     }
 
     function confirmSelection() {
-        if (!selectedElement) return;
+        // Do not export a detached/moved-to-another-document target, and
+        // never silently substitute a different element at confirmation.
+        if (!isCandidate(selectedElement)) {
+            dropSelection();
+            return;
+        }
         const element = selectedElement;
         ensureLibs().then(function () {
             const markdown = convertToMarkdown(element);
@@ -653,7 +822,7 @@
 
     function stopEverywhere() {
         if (IS_TOP) broadcast({ cmd: 'stop' });
-        else { post(window.top, { cmd: 'stop' }); endSelecting(); }
+        else { post(window.top, { cmd: 'requestStop' }); endSelecting(); }
     }
 
     // ========================================================================
@@ -668,7 +837,13 @@
     function onMouseMove(e) {
         if (!isSelecting) return;
         claimHover();
-        select(pick(e.clientX, e.clientY, e));
+        if (navigationAnchor && isCandidate(selectedElement) &&
+                Math.hypot(e.clientX - navigationAnchor.x, e.clientY - navigationAnchor.y) <= NAVIGATION_POINTER_SLOP) {
+            return;
+        }
+        const target = pick(e.clientX, e.clientY, e);
+        if (navigationAnchor || target !== selectedElement) clearNavigation();
+        select(target);
     }
 
     // Swallowing the mousedown is not enough: the mouseup, click and auxclick
@@ -683,7 +858,13 @@
         e.preventDefault();
         e.stopImmediatePropagation();
         suppressUntil = Date.now() + 700;
-        select(pick(e.clientX, e.clientY, e));
+        // The highlighted element is authoritative. In particular, a click
+        // after expanding a child to its parent must not hit-test the child
+        // again. Only pick here when there has been no selection yet.
+        if (!selectedElement) {
+            claimHover();
+            select(pick(e.clientX, e.clientY, e));
+        }
         confirmSelection();
     }
 
@@ -697,25 +878,80 @@
         e.stopImmediatePropagation();
     }
 
+    // One detent of a mouse wheel is one level, however fast they arrive; one
+    // touchpad swipe, which is a stream of events, is also one level.
+    // WheelEvent does not name the device. Line/page mode is always detents.
+    // Pixel mode can be either, since Chromium reports mouse wheels in pixels
+    // too: see isPixelDetent(). Everything else in pixel mode is grouped by
+    // direction, at ALL magnitudes because touchpad momentum produces large
+    // deltas, and a pause or a reversal rearms it.
+    const WHEEL_GESTURE_QUIET_MS = 150;
+    const WHEEL_DELTA_THRESHOLD = 24;
+    let wheelGestureTimer = null;
+    let wheelGestureConsumed = false;
+    let wheelGestureDirection = 0;
+    let wheelGestureDelta = 0;
+
+    function resetWheelGesture() {
+        if (wheelGestureTimer !== null) clearTimeout(wheelGestureTimer);
+        wheelGestureTimer = null;
+        wheelGestureConsumed = false;
+        wheelGestureDirection = 0;
+        wheelGestureDelta = 0;
+    }
+
+    // wheelDelta counts 120 per detent whatever the pixel delta is (which
+    // depends on the OS scroll setting and page zoom). A touchpad event can hit
+    // a multiple of 120 by chance, but only in the middle of a burst.
+    function isPixelDetent(e) {
+        const ticks = Math.abs(e.wheelDeltaY);
+        return ticks > 0 && ticks % 120 === 0 && wheelGestureTimer === null;
+    }
+
+    function wheelStep(direction, x, y) {
+        const changed = direction < 0 ? selectWheelParent() : selectWheelChild(x, y);
+        if (changed) anchorNavigation(x, y);
+    }
+
     function onWheel(e) {
         if (!isSelecting) return;
         e.preventDefault();
         e.stopImmediatePropagation();
-        if (!selectedElement) return;
-        if (e.deltaY < 0) selectParent();
-        else selectFirstChild();
-    }
 
-    function selectParent() {
-        const parent = selectedElement.parentElement ||
-            (selectedElement.getRootNode() instanceof ShadowRoot ? selectedElement.getRootNode().host : null);
-        if (parent && parent !== document.documentElement) select(parent);
-    }
+        // Read deltaMode before deltaY, which may affect how older browsers
+        // report the delta for compatibility. Ignore nonvertical input.
+        const mode = e.deltaMode;
+        const delta = e.deltaY;
+        if (!Number.isFinite(delta) || delta === 0 || e.ctrlKey) return;
+        if (!isCandidate(selectedElement)) {
+            dropSelection();
+            claimHover();
+            select(pick(e.clientX, e.clientY, e));
+            if (!selectedElement) return;
+        } else {
+            claimHover();
+        }
 
-    function selectFirstChild() {
-        const kid = selectedElement.firstElementChild ||
-            (selectedElement.shadowRoot ? selectedElement.shadowRoot.firstElementChild : null);
-        if (kid) select(kid);
+        const direction = delta < 0 ? -1 : 1;
+        if (mode === 1 || mode === 2 || isPixelDetent(e)) {
+            resetWheelGesture();
+            wheelStep(direction, e.clientX, e.clientY);
+            return;
+        }
+
+        if (wheelGestureDirection && direction !== wheelGestureDirection) {
+            resetWheelGesture();
+        }
+        wheelGestureDirection = direction;
+        wheelGestureDelta += Math.abs(delta);
+
+        if (!wheelGestureConsumed && wheelGestureDelta >= WHEEL_DELTA_THRESHOLD) {
+            wheelGestureConsumed = true;
+            wheelStep(direction, e.clientX, e.clientY);
+        }
+
+        if (wheelGestureTimer !== null) clearTimeout(wheelGestureTimer);
+        wheelGestureTimer = setTimeout(resetWheelGesture, WHEEL_GESTURE_QUIET_MS);
     }
 
     function matchesShortcut(e) {
@@ -734,22 +970,22 @@
 
         if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); stopEverywhere(); return; }
         if (e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); confirmSelection(); return; }
-        if (!selectedElement) return;
+        if (!isCandidate(selectedElement)) { dropSelection(); return; }
 
         let handled = true;
         switch (e.key) {
-            case 'ArrowUp': selectParent(); break;
-            case 'ArrowDown': selectFirstChild(); break;
+            case 'ArrowUp': selectKeyboard(parentAcrossShadow(selectedElement)); break;
+            case 'ArrowDown': selectKeyboard(firstSelectableChild(selectedElement)); break;
             case 'ArrowLeft': {
                 let node = selectedElement;
                 while (node && !node.previousElementSibling && node.parentElement) node = node.parentElement;
-                if (node && node.previousElementSibling) select(node.previousElementSibling);
+                if (node && node.previousElementSibling) selectKeyboard(node.previousElementSibling);
                 break;
             }
             case 'ArrowRight': {
                 let node = selectedElement;
                 while (node && !node.nextElementSibling && node.parentElement) node = node.parentElement;
-                if (node && node.nextElementSibling) select(node.nextElementSibling);
+                if (node && node.nextElementSibling) selectKeyboard(node.nextElementSibling);
                 break;
             }
             case 'z': case 'Z': {
@@ -761,7 +997,7 @@
                     peelDepth = e.shiftKey ? Math.max(0, peelDepth - 1)
                                            : Math.min(peelDepth + 1, stack.length - 1);
                     peelBase = stack[0];
-                    select(stack[Math.min(peelDepth, stack.length - 1)]);
+                    selectKeyboard(stack[Math.min(peelDepth, stack.length - 1)]);
                 }
                 break;
             }

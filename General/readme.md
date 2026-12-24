@@ -16,7 +16,10 @@
 1. Install a user script manager, such as Tampermonkey or Greasemonkey.
 2. Add this script to your user script manager.
 3. On any webpage, press `Ctrl + M` or open the function from the script manager's menu to start selecting HTML elements.
-4. During selection, follow the guide to select elements using the mouse wheel or arrow keys. Click or press `Enter` to convert, `Esc` to cancel.
+4. During selection, follow the guide to select elements using the mouse wheel or arrow keys. Click or press `Enter` to convert **the element shown by the highlight**, or `Esc` to cancel.
+   - Wheel up expands to the parent. Wheel down reverses that expansion to the same child; without a valid history, it follows the branch under the pointer.
+   - Small pointer movements (up to 6 CSS pixels from the last navigation position) preserve the adjusted selection. Move farther to select a new element.
+   - One click of a mouse wheel moves one level, however fast you turn it. One touchpad swipe moves one level; pause for about 150 ms before the next, or reverse direction to contract. A smooth-scrolling (high-resolution) mouse wheel behaves like a touchpad.
    - If a transparent overlay, sticky header or full-page shield sits on top of what you want, press `Z` to dig down through the stacked layers under the cursor (`Shift+Z` to come back up). The label on the highlight shows what is currently selected.
    - Content inside an iframe can be selected directly: hover into the frame and the highlight follows. The preview always opens in the main page.
 5. After selection, you can edit the converted Markdown code on the left, with a preview available on the right.
