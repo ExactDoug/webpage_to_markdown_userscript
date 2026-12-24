@@ -269,14 +269,32 @@
         }
     }
 
+    function isVisibleFrame(frame) {
+        const r = frame.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return false; // trackers and the like
+        // The options have been renamed once; browsers ignore the unknown ones.
+        return typeof frame.checkVisibility !== 'function' || frame.checkVisibility({
+            visibilityProperty: true, checkVisibilityCSS: true,
+            opacityProperty: true, checkOpacity: true
+        });
+    }
+
+    function isFrameLoading(frame, doc) {
+        if (doc.readyState === 'loading') return true;
+        // Until its page arrives (or for good, if it is lazy and off screen) a
+        // frame holds a blank, readable document that claims to be complete.
+        return doc.URL === 'about:blank' && !(doc.body && doc.body.hasChildNodes()) &&
+            (frame.hasAttribute('srcdoc') || /^(https?|file|blob):/.test(frame.src));
+    }
+
     function cloneFrame(frame, report) {
         const holder = exportDoc.createElement('div');
-        const r = frame.getBoundingClientRect();
-        if (r.width < 2 || r.height < 2) return holder; // trackers and the like
-        let body = null;
-        try { body = frame.contentDocument && frame.contentDocument.body; } catch (e) { }
-        if (body) appendRendered(holder, body, report);
-        else report.unreadableFrames++;
+        if (!isVisibleFrame(frame)) return holder;
+        let doc = null;
+        try { doc = frame.contentDocument; } catch (e) { }
+        if (doc && isFrameLoading(frame, doc)) report.loadingFrames++;
+        else if (!doc || !doc.body) report.unreadableFrames++;
+        if (doc && doc.body) appendRendered(holder, doc.body, report);
         return holder;
     }
 
@@ -885,23 +903,39 @@
         guideTip = null;
     }
 
+    // What the export had to leave out, or '' if nothing.
+    function missingFrames(result) {
+        const count = n => n + (n === 1 ? ' embedded frame' : ' embedded frames');
+        const unreadable = Number(result.unreadableFrames) || 0;
+        const loading = Number(result.loadingFrames) || 0;
+        const parts = [];
+        if (unreadable > 0) {
+            parts.push(count(unreadable) + ' could not be included. ' +
+                'To convert that content, select it inside the frame.');
+        }
+        if (loading > 0) {
+            parts.push(count(loading) + ' had not finished loading, so content may be missing. ' +
+                'Scroll to it, let it load, then convert again.');
+        }
+        return parts.join(' ');
+    }
+
     // Top frame only.
     function showResult(result) {
         broadcast({ cmd: 'stop' });
+        const missing = missingFrames(result);
         if (!result.markdown.trim()) {
-            // Usually a transparent layer: the highlight covers the content,
-            // but the element is empty. Never pick something else silently.
-            notice('Nothing to convert in ' + result.label + '. If it is covering the content, ' +
-                'hover it and press Z to select what is underneath. Press Esc to cancel.');
+            // Without frames to blame it is usually a transparent layer: the
+            // highlight covers the content, but the element is empty. Never
+            // pick something else silently.
+            notice('Nothing to convert in ' + result.label + '. ' + (missing ||
+                'If it is covering the content, hover it and press Z to select what is underneath.') +
+                ' Press Esc to cancel.');
             startSelecting();
             return;
         }
         showMarkdownModal(result.markdown);
-        const frames = Number(result.unreadableFrames) || 0;
-        if (frames > 0) {
-            notice(frames + (frames === 1 ? ' embedded frame' : ' embedded frames') +
-                ' could not be included. To convert that content, select it inside the frame.');
-        }
+        if (missing) notice(missing);
     }
 
     function confirmSelection() {
@@ -913,7 +947,7 @@
         }
         const element = selectedElement;
         ensureLibs().then(function () {
-            const result = { cmd: 'result', label: describe(element), unreadableFrames: 0 };
+            const result = { cmd: 'result', label: describe(element), unreadableFrames: 0, loadingFrames: 0 };
             result.markdown = convertToMarkdown(element, result);
             if (IS_TOP) showResult(result);
             else post(window.top, result);

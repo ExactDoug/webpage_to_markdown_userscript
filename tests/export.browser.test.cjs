@@ -45,6 +45,15 @@ const pages = {
         <iframe src="/article" style="width:500px;height:150px"></iframe>
         <iframe src="/hidden" style="width:0;height:0;border:0"></iframe>
         <iframe src="http://localhost:PORT/hidden" style="width:500px;height:80px"></iframe><p>AFTER</p></div>`,
+    '/hidden-frames': `<style>iframe{width:300px;height:80px}</style><div id="outer"><p id="lead">BEFORE</p>
+        <iframe src="/hidden" style="visibility:hidden"></iframe><iframe src="/hidden" style="opacity:0"></iframe>
+        <div style="visibility:hidden"><iframe src="/hidden"></iframe></div>
+        <iframe src="http://localhost:PORT/hidden" style="visibility:hidden"></iframe>
+        <iframe src="/article"></iframe></div>`,
+    '/only-frame': `<div id="outer"><div id="lead" style="height:30px"></div>
+        <iframe src="http://localhost:PORT/hidden"></iframe></div>`,
+    '/loading': `<div id="outer"><p id="lead">BEFORE</p><iframe src="/stalled"></iframe>
+        <iframe id="partial" src="/partial"></iframe><iframe></iframe></div>`,
     '/article': article,
     '/hidden': '<p>HIDDEN</p>',
     '/layer': `<div style="position:relative"><div id="under">${article}</div>
@@ -63,13 +72,20 @@ const skip = playwright ? false : 'playwright-core not found (set PLAYWRIGHT_COR
 describe('export in ' + engine, { skip, concurrency: 4 }, () => {
     before(async () => {
         server = http.createServer((req, res) => {
+            // Never finish: one sends nothing at all, one stops half way.
+            if (req.url === '/stalled') return;
+            if (req.url === '/partial') {
+                res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+                res.write('<!doctype html><body><p>PARTIAL</p>' + ' '.repeat(4096));
+                return;
+            }
             const body = pages[req.url];
             if (body === undefined) { res.writeHead(404); res.end(); return; }
             const headers = { 'content-type': 'text/html; charset=utf-8' };
             if (req.url === '/trusted-types') headers['content-security-policy'] = "require-trusted-types-for 'script'";
             res.writeHead(200, headers);
             res.end('<!doctype html><title>fixture</title><body style="margin:40px">' +
-                body.replace('PORT', server.address().port));
+                body.replaceAll('PORT', server.address().port));
         });
         await new Promise(resolve => server.listen(0, resolve));
         base = 'http://127.0.0.1:' + server.address().port;
@@ -77,11 +93,11 @@ describe('export in ' + engine, { skip, concurrency: 4 }, () => {
     });
     after(async () => {
         if (browser) await browser.close();
-        if (server) server.close();
+        if (server) { server.closeAllConnections(); server.close(); }
     });
 
     // Opens a fixture in selection mode. `errors` must stay empty.
-    async function open(url) {
+    async function open(url, waitUntil = 'load') {
         const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
         const page = await context.newPage();
         const errors = [];
@@ -98,7 +114,7 @@ describe('export in ' + engine, { skip, concurrency: 4 }, () => {
             };
             document.addEventListener('DOMContentLoaded', () => {${source}\n});
         })();` });
-        await page.goto(base + url, { waitUntil: 'load' });
+        await page.goto(base + url, { waitUntil });
         await page.keyboard.press('Control+m');
         await page.locator('.h2m-tip').first().waitFor();
         const box = () => page.evaluate(() => {
@@ -173,6 +189,34 @@ describe('export in ' + engine, { skip, concurrency: 4 }, () => {
         const { t, markdown } = await convertWrapper('/frame');
         assert.deepEqual(words(markdown), ['BEFORE', 'ALPHA', 'BRAVO', 'AFTER']);
         assert.match(await t.notice(), /^1 embedded frame /);
+        await t.close();
+    });
+
+    test('iframes hidden with CSS are neither exported nor reported', async () => {
+        const { t, markdown } = await convertWrapper('/hidden-frames');
+        assert.deepEqual(words(markdown), ['BEFORE', 'ALPHA', 'BRAVO']);
+        assert.equal(await t.page.locator('.h2m-notice').count(), 0);
+        await t.close();
+    });
+
+    test('iframes that are still loading are reported, and what they have so far is kept', async () => {
+        const t = await open('/loading', 'domcontentloaded');
+        await t.page.frameLocator('#partial').getByText('PARTIAL').waitFor();
+        await t.hover('#lead');
+        await t.press('ArrowUp', 'Enter');
+        assert.deepEqual(words(await t.markdown()), ['BEFORE', 'PARTIAL']);
+        assert.match(await t.notice(), /^2 embedded frames had not finished loading/);
+        await t.close();
+    });
+
+    test('when only an unreadable iframe is selected, the message is about the iframe', async () => {
+        const t = await open('/only-frame');
+        await t.hover('#lead');
+        await t.press('ArrowUp', 'Enter');
+        const notice = await t.notice();
+        assert.match(notice, /^Nothing to convert in div#outer\. 1 embedded frame could not be included.*inside the frame/);
+        assert.doesNotMatch(notice, /press Z/);
+        assert.equal(await t.page.locator('.h2m-modal').count(), 0);
         await t.close();
     });
 
