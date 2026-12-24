@@ -793,6 +793,17 @@
         const delta = e.deltaY * multiplier;
         const direction = delta < 0 ? -1 : 1;
 
+        // Conventional mouse wheels commonly emit one large delta per
+        // detent. Preserve that one-event/one-step behavior. Trackpads and
+        // high-resolution devices generally emit smaller deltas, which are
+        // accumulated into one gesture below.
+        if (Math.abs(delta) >= 80) {
+            resetWheelGesture();
+            if (direction < 0) selectWheelParent();
+            else selectWheelChild(e.clientX, e.clientY);
+            return;
+        }
+
         if (wheelGestureDirection && direction !== wheelGestureDirection) {
             // A reversal starts a new gesture rather than allowing residual
             // delta from the previous direction to trigger an unexpected step.
