@@ -140,10 +140,25 @@ Notes for anyone touching this area:
 
 ## Testing
 
+The selection regression suite is checked into this repository. Run it with Node.js 18+:
+
+```sh
+node --check General/html2md.user.js
+node --test tests/selection.test.cjs
+```
+
+It runs the production event handlers and highlight logic in a VM with controlled DOM, timers,
+frame messaging and conversion-boundary stubs. It verifies which element reaches conversion
+rather than reimplementing the selection algorithm. It does **not** replace real-browser tests of
+actual input-device events, Markdown serialization or userscript manager injection. See
+[tests/README.md](tests/README.md) for browser verification scenarios.
+
+### Earlier browser harness
+
 Verified with a Chrome DevTools Protocol harness driving **real** mouse and keyboard input
 against headless Chromium (Playwright's build at
 `~/.cache/ms-playwright/chromium-1237/chrome-linux64/chrome`), with the userscript injected via
-`Page.addScriptToEvaluateOnNewDocument` and `GM_*` stubbed. **The harness is deliberately not in
+`Page.addScriptToEvaluateOnNewDocument` and `GM_*` stubbed. **That older, broader browser harness is not in
 this repo** — rebuild it or ask for the copy from the session that wrote it.
 
 The 15 checks it makes:
