@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Easy Web Page to Markdown
 // @namespace    http://tampermonkey.net/
-// @version      0.4.2
+// @version      0.4.3
 // @description  Convert selected HTML to Markdown
 // @author       ExactDoug (forked from shiquda)
 // @match        *://*/*
@@ -222,20 +222,87 @@
     // HTML2Markdown
     // ========================================================================
 
-    // Clone the subtree for export.
-    //
-    // Two things a plain cloneNode(true) + outerHTML misses:
-    //   1. Live form state. DOM .value/.checked never appear in outerHTML, so
+    // Clone what the element SHOWS, which is not the same as its outerHTML:
+    //   1. Live form state. DOM .value/.checked never appear as attributes, so
     //      Turndown would see empty fields (fixed in v0.3.17).
-    //   2. Shadow DOM. A web component renders its content in a shadow root,
-    //      which outerHTML does not include at all, so such an element
-    //      converted to nothing. When a host has a shadow root and no light
-    //      children, we export the shadow content instead. Hosts that DO have
-    //      light children are left alone, since their children are the slotted
-    //      content and taking both would duplicate it.
-    function cloneForExport(node) {
-        const clone = node.cloneNode(false);
-        const tag = node.nodeName;
+    //   2. Shadow DOM. A component shows its shadow tree, with its own children
+    //      appearing only where a <slot> places them. Both halves matter:
+    //      taking just one of them loses the article or loses the footer.
+    //   3. Iframes. Their document is not part of the element at all. The ones
+    //      this page may read are included; the rest are counted, so the user
+    //      can be told.
+    //
+    // The clone is built in an inert document: no custom element code runs in
+    // it and its images do not load.
+    let exportDoc = null;
+
+    function isShadowSlot(node) {
+        return node.localName === 'slot' && typeof node.assignedNodes === 'function' &&
+            !!node.getRootNode().host;
+    }
+
+    function renderedChildren(node) {
+        if (node.shadowRoot) return node.shadowRoot.childNodes;
+        // flatten resolves slots passed on to other slots, and falls back to
+        // the slot's default content when nothing is assigned to it.
+        if (isShadowSlot(node)) return node.assignedNodes({ flatten: true });
+        return node.childNodes;
+    }
+
+    function appendRendered(target, node, report) {
+        for (const child of renderedChildren(node)) {
+            if (child.nodeType === 3) {
+                let text = exportDoc.importNode(child, false);
+                // Loose text in a row shows as a cell, and the table rules
+                // expect every child of a row to be an element.
+                if (target.nodeName === 'TR' && text.data.trim()) {
+                    const cell = exportDoc.createElement('td');
+                    cell.appendChild(text);
+                    text = cell;
+                }
+                target.appendChild(text);
+            } else if (child.nodeType === 1) {
+                if (child.classList.contains('h2m-ui')) continue;
+                if (isShadowSlot(child)) appendRendered(target, child, report);
+                else target.appendChild(cloneForExport(child, report));
+            }
+        }
+    }
+
+    function isVisibleFrame(frame) {
+        const r = frame.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return false; // trackers and the like
+        // The options have been renamed once; browsers ignore the unknown ones.
+        return typeof frame.checkVisibility !== 'function' || frame.checkVisibility({
+            visibilityProperty: true, checkVisibilityCSS: true,
+            opacityProperty: true, checkOpacity: true
+        });
+    }
+
+    function isFrameLoading(frame, doc) {
+        if (doc.readyState === 'loading') return true;
+        // Until its page arrives (or for good, if it is lazy and off screen) a
+        // frame holds a blank, readable document that claims to be complete.
+        return doc.URL === 'about:blank' && !(doc.body && doc.body.hasChildNodes()) &&
+            (frame.hasAttribute('srcdoc') || /^(https?|file|blob):/.test(frame.src));
+    }
+
+    function cloneFrame(frame, report) {
+        const holder = exportDoc.createElement('div');
+        if (!isVisibleFrame(frame)) return holder;
+        let doc = null;
+        try { doc = frame.contentDocument; } catch (e) { }
+        if (doc && isFrameLoading(frame, doc)) report.loadingFrames++;
+        else if (!doc || !doc.body) report.unreadableFrames++;
+        if (doc && doc.body) appendRendered(holder, doc.body, report);
+        return holder;
+    }
+
+    function cloneForExport(node, report) {
+        const clone = exportDoc.importNode(node, false);
+        const tag = clone.nodeName;
+
+        if (tag === 'IFRAME' || tag === 'FRAME') return cloneFrame(node, report);
 
         if (tag === 'TEXTAREA') {
             const val = typeof node.value === 'string' ? node.value : node.textContent;
@@ -254,12 +321,7 @@
             return clone;
         }
 
-        const shadow = node.shadowRoot;
-        const source = (shadow && node.children.length === 0) ? shadow : node;
-        for (const child of source.childNodes) {
-            if (child.nodeType === 1) clone.appendChild(cloneForExport(child));
-            else if (child.nodeType === 3) clone.appendChild(child.cloneNode(false));
-        }
+        appendRendered(clone, node, report);
 
         if (tag === 'SELECT') {
             const options = clone.querySelectorAll('option');
@@ -272,8 +334,33 @@
         return clone;
     }
 
-    function convertToMarkdown(element) {
-        return turndownService.turndown(cloneForExport(element).outerHTML);
+    function unwrapCells(part) {
+        const content = exportDoc.createElement('div');
+        while (part.firstChild) {
+            const child = part.removeChild(part.firstChild);
+            content.appendChild(/^(TR|TD|TH)$/.test(child.nodeName) ? unwrapCells(child) : child);
+        }
+        return content;
+    }
+
+    // `report` collects what the user should be told about the export.
+    function convertToMarkdown(element, report) {
+        exportDoc = exportDoc || document.implementation.createHTMLDocument('');
+        let clone = cloneForExport(element, report);
+        // The table rules put each cell on one line. That suits rows of data,
+        // but a cell on its own is just content, and so are the rows of a table
+        // used for page layout.
+        if (/^(TD|TH|CAPTION)$/.test(clone.nodeName) ||
+                (/^(TR|THEAD|TBODY|TFOOT)$/.test(clone.nodeName) &&
+                 clone.querySelector('table, p, ul, ol, pre, blockquote, h1, h2, h3, h4, h5, h6'))) {
+            clone = unwrapCells(clone);
+        }
+        // Hand Turndown nodes, not HTML: it would have to parse HTML, which
+        // pages that enforce Trusted Types forbid. It converts the children of
+        // the node it is given, hence the wrapper.
+        const root = exportDoc.createElement('x-turndown');
+        root.appendChild(clone);
+        return turndownService.turndown(root);
     }
 
     // ========================================================================
@@ -385,6 +472,14 @@
         if (!timeout) return el;
         setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, timeout);
         return el;
+    }
+
+    // A message about the conversion itself. Contains page-derived text (ids,
+    // class names), so it is only ever set as text.
+    function notice(message) {
+        const el = tip('', 8000);
+        el.className += ' h2m-notice';
+        el.textContent = message;
     }
 
     // ========================================================================
@@ -612,8 +707,22 @@
     let peelDepth = 0;
     let peelBase = null;
 
+    // Everything under the point, innermost layer first, including the layers
+    // inside open shadow roots (elementsFromPoint stops at the host).
     function stackAt(x, y) {
-        const stack = document.elementsFromPoint(x, y).filter(isCandidate);
+        const stack = [];
+        (function walk(root) {
+            for (const el of root.elementsFromPoint(x, y)) {
+                // A shadow root may also list elements from outside itself.
+                if (!isCandidate(el) || el.getRootNode() !== root) continue;
+                if (el.shadowRoot) walk(el.shadowRoot);
+                stack.push(el);
+            }
+        })(document);
+        // Peeling starts from the element that hovering highlights. A layer in
+        // a component that covers its slotted content is listed after it.
+        const top = stack.indexOf(deepElementFromPoint(x, y));
+        if (top > 0) stack.unshift(stack.splice(top, 1)[0]);
         return stack.length ? stack : null;
     }
 
@@ -693,10 +802,7 @@
                 else dropSelection();
                 break;
             case 'result':
-                if (IS_TOP && typeof data.markdown === 'string') {
-                    broadcast({ cmd: 'stop' });
-                    showMarkdownModal(data.markdown);
-                }
+                if (IS_TOP && typeof data.markdown === 'string') showResult(data);
                 break;
         }
     });
@@ -797,6 +903,41 @@
         guideTip = null;
     }
 
+    // What the export had to leave out, or '' if nothing.
+    function missingFrames(result) {
+        const count = n => n + (n === 1 ? ' embedded frame' : ' embedded frames');
+        const unreadable = Number(result.unreadableFrames) || 0;
+        const loading = Number(result.loadingFrames) || 0;
+        const parts = [];
+        if (unreadable > 0) {
+            parts.push(count(unreadable) + ' could not be included. ' +
+                'To convert that content, select it inside the frame.');
+        }
+        if (loading > 0) {
+            parts.push(count(loading) + ' had not finished loading, so content may be missing. ' +
+                'Scroll to it, let it load, then convert again.');
+        }
+        return parts.join(' ');
+    }
+
+    // Top frame only.
+    function showResult(result) {
+        broadcast({ cmd: 'stop' });
+        const missing = missingFrames(result);
+        if (!result.markdown.trim()) {
+            // Without frames to blame it is usually a transparent layer: the
+            // highlight covers the content, but the element is empty. Never
+            // pick something else silently.
+            notice('Nothing to convert in ' + result.label + '. ' + (missing ||
+                'If it is covering the content, hover it and press Z to select what is underneath.') +
+                ' Press Esc to cancel.');
+            startSelecting();
+            return;
+        }
+        showMarkdownModal(result.markdown);
+        if (missing) notice(missing);
+    }
+
     function confirmSelection() {
         // Do not export a detached/moved-to-another-document target, and
         // never silently substitute a different element at confirmation.
@@ -806,13 +947,10 @@
         }
         const element = selectedElement;
         ensureLibs().then(function () {
-            const markdown = convertToMarkdown(element);
-            if (IS_TOP) {
-                broadcast({ cmd: 'stop' });
-                showMarkdownModal(markdown);
-            } else {
-                post(window.top, { cmd: 'result', markdown: markdown });
-            }
+            const result = { cmd: 'result', label: describe(element), unreadableFrames: 0, loadingFrames: 0 };
+            result.markdown = convertToMarkdown(element, result);
+            if (IS_TOP) showResult(result);
+            else post(window.top, result);
         }).catch(function (err) {
             broadcast({ cmd: 'stop' });
             if (IS_TOP) tip('Easy Web Page to Markdown: ' + err.message, 4000);
@@ -1239,6 +1377,12 @@
             display: flex;
             justify-content: center;
             align-items: center;
+        }
+        .h2m-tip.h2m-notice {
+            top: 12px;
+            left: 50%;
+            transform: translateX(-50%);
+            max-width: min(640px, 90vw);
         }
         .h2m-tip {
             position: fixed;

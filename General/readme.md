@@ -21,6 +21,9 @@
    - Small pointer movements (up to 6 CSS pixels from the last navigation position) preserve the adjusted selection. Move farther to select a new element.
    - One click of a mouse wheel moves one level, however fast you turn it. One touchpad swipe moves one level; pause for about 150 ms before the next, or reverse direction to contract. A smooth-scrolling (high-resolution) mouse wheel behaves like a touchpad.
    - If a transparent overlay, sticky header or full-page shield sits on top of what you want, press `Z` to dig down through the stacked layers under the cursor (`Shift+Z` to come back up). The label on the highlight shows what is currently selected.
+   - Web components are converted as they appear on the page, including content placed into their slots. Components that keep their internals closed to scripts can only give up the content passed into them.
+   - Selecting something that surrounds an iframe includes the iframe's content when the page is allowed to read it, which normally means the same site. Otherwise a message says how many frames were left out, or had not finished loading. Frames the page hides are skipped.
+   - If the selected element has nothing to convert, a message says so and you stay in selection mode.
    - Content inside an iframe can be selected directly: hover into the frame and the highlight follows. The preview always opens in the main page.
 5. After selection, you can edit the converted Markdown code on the left, with a preview available on the right.
 6. You can either copy the Markdown to your clipboard, download it as a .md file, or configure the code to import it into Obsidian (using [Obsidian Advanced URI](https://vinzent03.github.io/obsidian-advanced-uri/installing)).

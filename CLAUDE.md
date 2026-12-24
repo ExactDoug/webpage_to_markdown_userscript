@@ -62,7 +62,7 @@ One IIFE, `'use strict'`, sections in this order:
 | User config | Shortcut and Obsidian settings via `GM_getValue`/`GM_setValue` |
 | Tiny DOM helpers | `h()`, `toSafeFragment()`, `setHTML()` — replaced jQuery |
 | Library initialization | `initLibs()` / `ensureLibs()` — calls the vendored factories once |
-| HTML2Markdown | `cloneForExport()` (form state + shadow expansion), `convertToMarkdown()` |
+| HTML2Markdown | `cloneForExport()` (form state, shadow trees, slots, readable iframes), `convertToMarkdown()` |
 | Preview modal | Native DOM; copy / download / Obsidian / live preview / synced scroll |
 | Highlight overlay | Fixed overlay + label, drawn from `getBoundingClientRect()` |
 | Hit testing | `pick()`, `deepElementFromPoint()`, `stackAt()`, peel depth |
@@ -104,7 +104,9 @@ Each piece exists because of a specific way selection failed:
 |---|---|
 | Capture-phase listeners | Widgets calling `stopPropagation()` were dead zones — hovering highlighted nothing |
 | `composedPath()[0]` + shadow recursion | `event.target` is retargeted to the shadow host, making component internals unreachable |
-| Shadow expansion in `cloneForExport()` | Shadow content is absent from `outerHTML`, so components converted to nothing |
+| `renderedChildren()` in `cloneForExport()` | Shadow content is absent from `outerHTML`, and a component's own children show only where a `<slot>` puts them. Taking either half alone loses content |
+| Turndown is given nodes, not HTML | Parsing an HTML string throws on pages that enforce Trusted Types |
+| `stackAt()` walks open shadow roots | `document.elementsFromPoint` stops at the host, so `Z` jumped out of the component |
 | Overlay highlight instead of a CSS class | Page CSS with higher specificity hid the highlight; the added border also reflowed the page under the cursor |
 | `Z` / `Shift+Z` peel via `elementsFromPoint` | Transparent overlays, sticky headers and full-page shields were the only selectable thing |
 | `rectOf()` union fallback | `display:contents` elements have an empty border box, so the highlight vanished on ArrowUp |
@@ -145,9 +147,11 @@ The selection regression suite is checked into this repository. Run it with Node
 ```sh
 node --check General/html2md.user.js
 node --test tests/selection.test.cjs
+PLAYWRIGHT_CORE=<path to playwright-core> node --test tests/export.browser.test.cjs
 ```
 
-It runs the production event handlers and highlight logic in a VM with controlled DOM, timers,
+The export suite needs a real browser and skips itself without Playwright. The selection suite
+runs the production event handlers and highlight logic in a VM with controlled DOM, timers,
 frame messaging and conversion-boundary stubs. It verifies which element reaches conversion
 rather than reimplementing the selection algorithm. It does **not** replace real-browser tests of
 actual input-device events, Markdown serialization or userscript manager injection. See
