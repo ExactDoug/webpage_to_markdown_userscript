@@ -773,6 +773,7 @@
     let wheelGestureDelta = 0;
 
     function resetWheelGesture() {
+        if (wheelGestureTimer !== null) clearTimeout(wheelGestureTimer);
         wheelGestureTimer = null;
         wheelGestureConsumed = false;
         wheelGestureDirection = 0;
